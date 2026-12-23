@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head><script src="https://myhub.ia.br/canvas-vendor/tailwind.js"></script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#123b35">
+  <title>FotoTempo — registros colaborativos</title>
+
+  <!--
+  FOTO TEMPO — PROTÓTIPO WEB RESPONSIVO EM UM ÚNICO ARQUIVO
+  Salve como index.html e publique por HTTPS. Câmera, GPS e sensores precisam de
+  HTTPS (ou localhost). OpenLayers e Supabase são carregados por CDN.
+
+  CONFIGURAÇÃO PARA PUBLICAR:
+  1) Crie um projeto no Supabase e habilite Authentication > Providers > Anonymous.
+  2) Crie um bucket público chamado "fotos".
+  3) No SQL Editor do Supabase, execute o SQL abaixo.
+  4) Substitua SUPABASE_URL e SUPABASE_ANON_KEY no início do script.
+     A chave anon pode estar no navegador; nunca coloque a service_role key aqui.
+  5) Hospede este index.html em um site HTTPS, por exemplo, Netlify, Vercel ou
+     GitHub Pages. Configure as políticas de autenticação/origem conforme necessário.
+
+  SQL INICIAL (execute no Supabase; crie antes o bucket público "fotos"):
+
+  create table if not exists public.registros (
+    id uuid primary key default gen_random_uuid(),
+    owner_id uuid not null references auth.users(id) on delete cascade,
+    captured_at timestamptz not null,
+    weather text not null,
+    latitude double precision,
+    longitude double precision,
+    altitude double precision,
+    azimuth double precision,
+    direction text,
+    inclination double precision,
+    ambient_light double precision,
+    city text,
+    state text,
+    caption text,
+    photo_path text not null,
+    photo_url text not null,
+    status text not null default 'pending'
+      check (status in ('pending','approved','rejected')),
+    created_at timestamptz not null default now()
+  );
+
+  alter table public.registros enable row level security;
+
+  create policy "Leitura pública só de aprovados"
+  on public.registros for select to anon, authenticated
+  using (status = 'approved' or owner_id = auth.uid());
+
+  create policy "Usuário cria registro próprio pendente"
+  on public.registros for insert to authenticated
+  with check (owner_id = auth.uid() and status = 'pending');
+
+  create policy "Usuário exclui registro próprio"
+  on public.registros for delete to authenticated
+  using (owner_id = auth.uid());
+
+  -- Políticas para o bucket público "fotos". O primeiro diretório do caminho
+  -- deve ser o UUID do usuário (o aplicativo já usa esse padrão).
+  create policy "Leitura das fotos"
+  on storage.objects for select to anon, authenticated
+  using (bucket_id = 'fotos');
+
+  create policy "Upload no próprio diretório"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'fotos'
+    and (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+  create policy "Exclusão no próprio diretório"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'fotos'
+    and (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+  MODERAÇÃO:
+  - Por padrão, novas publicações ficam com status "pending" e não aparecem no
+    mapa público até um moderador aprová-las.
+  - Para aprovar após revisão, use o painel do Supabase:
+      update public.registros set status='approved' where id='UUID_DO_REGISTRO';
+  - Para rejeitar:
+      update public.registros set status='rejected' where id='UUID_DO_REGISTRO';
+  - Para uma operação real, implemente fila de denúncias, limites contra abuso e
+    moderação automatizada em Edge Function/servidor. Não confie em validação feita
+    somente no navegador.
+
+  LIMITAÇÕES DOS SENSORES:
+  GPS pode não fornecer altitude; bússola, inclinação e luz dependem do aparelho,
+  navegador, permissões e disponibilidade do sensor. A direção indicada é uma
+  estimativa dos sensores do dispositivo e pode não corresponder exatamente à
+  orientação óptica da câmera. Estados e municípios são informados pelo usuário
+  neste protótipo; não há geocodificação automática.
+  -->
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@v10.6.1/ol.css">
+  <script src="https://cdn.jsdelivr.net/npm/ol@v10.6.1/dist/ol.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+  <style>
+    :root {
+      --ink: #19342f;
+      --muted: #657772;
+      --green: #176b55;
+      --green-dark: #123b35;
+      --paper: #f4f7f4;
+      --line: #dce5df;
+      --white: #fff;
+      --shadow: 0 10px 30px rgba(15, 52, 43, .09);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--paper); }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    .topbar {
+      background: var(--green-dark); color: #fff; padding: 15px max(18px, calc((100vw - 1180px)/2));
+      display: flex; align-items: center; justify-content: space-between; gap: 18px;
+    }
+    .brand { display:flex; align-items:center; gap:11px; font-weight:800; letter-spacing:.2px; }
+    .brand-mark { display:grid; place-items:center; width:38px; height:38px; border-radius:13px; background:#d9f3df; color:var(--green-dark); font-size:20px; }
+    .topbar small { color:#c3d8d0; }
+    main { max-width:1180px; margin:auto; padding:24px 18px 48px; }
+    .intro { margin:0 0 20px; display:flex; justify-content:space-between; gap:20px; align-items:end; }
+    h1 { font-size:clamp(24px, 4vw, 36px); margin:0 0 6px; letter-spacing:-.8px; }
+    .intro p { margin:0; color:var(--muted); max-width:680px; line-height:1.5; }
+    .layout { display:grid; grid-template-columns:minmax(320px, .92fr) minmax(400px, 1.08fr); gap:18px; align-items:start; }
+    .panel { background:var(--white); border:1px solid var(--line); border-radius:20px; box-shadow:var(--shadow); overflow:hidden; }
+    .panel-head { padding:17px 19px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    .panel-head h2 { margin:0; font-size:17px; }
+    .content { padding:18px; }
+    .camera-wrap { position:relative; border-radius:16px; overflow:hidden; background:#10231f; aspect-ratio:4/3; display:grid; place-items:center; color:#d4e4de; }
+    #camera, #preview { width:100%; height:100%; object-fit:cover; display:none; }
+    #camera.active, #preview.active { display:block; }
+    .camera-placeholder { text-align:center; padding:20px; }
+    .camera-placeholder .icon { font-size:38px; display:block; margin-bottom:8px; }
+    #photoCanvas { display:none; }
+    .badge { position:absolute; left:12px; top:12px; background:#123b35d9; color:white; border-radius:999px; padding:7px 10px; font-size:12px; }
+    .sensor-row { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:13px 0 16px; }
+    .sensor { border:1px solid var(--line); border-radius:12px; padding:10px; min-height:61px; }
+    .sensor span { display:block; font-size:11px; color:var(--muted); margin-bottom:4px; }
+    .sensor b { font-size:13px; }
+    .field-grid { display:grid; grid-template-columns:1fr 1fr; gap:11px; }
+    .field { display:flex; flex-direction:column; gap:6px; }
+    .field.full { grid-column:1/-1; }
+    label { font-size:12px; font-weight:700; color:#49615a; }
+    input, select, textarea { width:100%; border:1px solid #cfdcd4; border-radius:10px; padding:10px 11px; background:#fff; color:var(--ink); outline:none; }
+    input:focus, select:focus, textarea:focus { border-color:#49977c; box-shadow:0 0 0 3px #d9f0e5; }
+    textarea { min-height:66px; resize:vertical; }
+    .toggleline { display:flex; align-items:center; gap:9px; margin:13px 0 2px; font-size:13px; }
+    .toggleline input { width:auto; accent-color:var(--green); }
+    .actions { display:flex; flex-wrap:wrap; gap:9px; margin-top:15px; }
+    .btn { border:0; border-radius:11px; padding:11px 14px; font-weight:750; transition:.15s; }
+    .btn:hover { transform:translateY(-1px); filter:brightness(.97); }
+    .primary { color:#fff; background:var(--green); }
+    .dark { color:#fff; background:var(--green-dark); }
+    .soft { color:var(--green-dark); background:#eaf4ed; }
+    .danger { color:#982e2e; background:#fceaea; }
+    .btn:disabled { opacity:.55; cursor:not-allowed; transform:none; }
+    #map { height:390px; background:#e4ece7; }
+    .filters { padding:15px 17px; display:grid; grid-template-columns:1fr 1fr; gap:9px; border-bottom:1px solid var(--line); }
+    .filters .field { gap:4px; }
+    .filters input, .filters select { padding:8px 9px; font-size:12px; }
+    .map-foot { padding:12px 16px; display:flex; justify-content:space-between; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
+    .legend { display:flex; gap:8px; flex-wrap:wrap; padding:0 16px 14px; }
+    .legend span { display:inline-flex; align-items:center; gap:5px; font-size:11px; color:#53655f; }
+    .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+    .feed { margin-top:18px; }
+    .feed-head { display:flex; justify-content:space-between; align-items:center; margin:0 0 10px; }
+    .feed-head h2 { margin:0; font-size:17px; }
+    #feedList { display:grid; grid-template-columns:repeat(2,1fr); gap:10px; }
+    .record { border:1px solid var(--line); border-radius:14px; padding:11px; display:flex; gap:10px; align-items:center; min-width:0; }
+    .record img { width:65px; height:65px; object-fit:cover; border-radius:10px; background:#e8efea; flex:none; }
+    .record-info { min-width:0; flex:1; }
+    .record-info b { display:block; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .record-info small { display:block; margin-top:5px; color:var(--muted); font-size:11px; }
+    .record-actions { display:flex; flex-direction:column; gap:5px; }
+    .record-actions button { border:0; background:#edf4ef; color:#31574a; padding:6px 7px; border-radius:7px; font-size:11px; }
+    .empty { color:var(--muted); padding:18px; text-align:center; border:1px dashed var(--line); border-radius:12px; grid-column:1/-1; font-size:13px; }
+    .notice { font-size:12px; line-height:1.5; color:#53665f; background:#f0f6f1; padding:11px 12px; border-radius:11px; margin-top:12px; }
+    #toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:#163d35; color:#fff; border-radius:12px; padding:11px 16px; box-shadow:var(--shadow); z-index:20; display:none; max-width:90vw; font-size:13px; }
+    .ol-zoom { top:auto!important; bottom:12px!important; left:12px!important; }
+    @media(max-width:850px) { .layout { grid-template-columns:1fr; } }
+    @media(max-width:520px) {
+      main { padding:18px 12px 34px; }
+      .topbar { padding:12px; }
+      .intro { align-items:flex-start; flex-direction:column; }
+      .content { padding:13px; }
+      .sensor-row { grid-template-columns:repeat(2,1fr); }
+      #map { height:320px; }
+      #feedList { grid-template-columns:1fr; }
+      .btn { padding:10px 12px; font-size:13px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">☼</span><span>FotoTempo<br><small>Observações do tempo, no lugar onde acontecem</small></span></div>
+    <small id="connectionStatus">Modo local · configure a publicação</small>
+  </header>
+
+  <main>
+    <section class="intro">
+      <div>
+        <h1>Registre o tempo ao seu redor</h1>
+        <p>Faça uma foto, marque a condição observada e compartilhe um registro geolocalizado. A precisão dos sensores depende do aparelho e das permissões concedidas.</p>
+      </div>
+    </section>
+
+    <div class="layout">
+      <section class="panel">
+        <div class="panel-head"><h2>📷 Nova observação</h2><span id="cameraState" class="badge" style="position:static;background:#eaf4ed;color:#31574a">Câmera desligada</span></div>
+        <div class="content">
+          <div class="camera-wrap">
+            <video id="camera" autoplay playsinline muted></video>
+            <img id="preview" alt="Prévia da foto">
+            <div class="camera-placeholder" id="cameraPlaceholder"><span class="icon">🌦️</span><b>Pronto para observar?</b><br><small>Ative a câmera ou escolha uma foto</small></div>
+            <span class="badge" id="liveBadge" hidden>● Sensores ativos</span>
+          </div>
+          <canvas id="photoCanvas"></canvas>
+
+          <div class="sensor-row">
+            <div class="sensor"><span>Posição GPS</span><b id="gpsValue">Não obtida</b></div>
+            <div class="sensor"><span>Altitude</span><b id="altValue">Indisponível</b></div>
+            <div class="sensor"><span>Azimute / direção</span><b id="azValue">Indisponível</b></div>
+            <div class="sensor"><span>Inclinação</span><b id="tiltValue">Indisponível</b></div>
+            <div class="sensor"><span>Luz ambiente</span><b id="lightValue">Indisponível</b></div>
+            <div class="sensor"><span>Horário local</span><b id="timeValue">—</b></div>
+          </div>
+
+          <div class="field-grid">
+            <div class="field full">
+              <label for="weather">Condição do tempo observada *</label>
+              <select id="weather"></select>
+            </div>
+            <div class="field"><label for="state">Estado (UF)</label><input id="state" maxlength="30" placeholder="Ex.: SP"></div>
+            <div class="field"><label for="city">Município</label><input id="city" maxlength="80" placeholder="Ex.: São Paulo"></div>
+            <div class="field full"><label for="caption">Legenda opcional</label><textarea id="caption" maxlength="240" placeholder="O que você observou?"></textarea></div>
+          </div>
+
+          <label class="toggleline"><input type="checkbox" id="stampToggle" checked> Estampar dados disponíveis na foto</label>
+          <label class="toggleline"><input type="checkbox" id="locationToggle" checked> Incluir localização na publicação</label>
+          <div class="actions">
+            <button class="btn soft" id="startCamera">Abrir câmera</button>
+            <button class="btn soft" id="choosePhoto">Escolher foto</button>
+            <input type="file" id="fileInput" accept="image/*" capture="environment" hidden>
+            <button class="btn primary" id="captureBtn" disabled>● Tirar foto</button>
+            <button class="btn dark" id="gpsBtn">Obter GPS</button>
+            <button class="btn soft" id="sensorBtn">Ativar sensores</button>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="publishBtn" disabled>Publicar observação</button>
+            <button class="btn soft" id="shareBtn" disabled>Compartilhar texto</button>
+            <button class="btn soft" id="downloadBtn" disabled>Baixar texto</button>
+          </div>
+          <div class="notice">Sua localização precisa não será incluída se desmarcar essa opção. Novas publicações ficam pendentes de revisão antes de aparecer no mapa público. Você pode excluir os registros publicados por você.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>🗺️ Mapa colaborativo</h2><button class="btn soft" id="refreshMap" style="padding:8px 10px">Atualizar</button></div>
+        <div class="filters">
+          <div class="field"><label for="filterWeather">Condição</label><select id="filterWeather"><option value="">Todas</option></select></div>
+          <div class="field"><label for="filterState">Estado</label><input id="filterState" placeholder="UF"></div>
+          <div class="field"><label for="filterCity">Município</label><input id="filterCity" placeholder="Município"></div>
+          <div class="field"><label for="filterFrom">De (data/hora)</label><input id="filterFrom" type="datetime-local"></div>
+          <div class="field"><label for="filterTo">Até (data/hora)</label><input id="filterTo" type="datetime-local"></div>
+          <div class="field" style="align-self:end"><button class="btn soft" id="applyFilters" style="padding:8px">Aplicar filtros</button></div>
+        </div>
+        <div id="map"></div>
+        <div class="map-foot"><span id="mapCount">0 registros no mapa</span><span>Somente publicações aprovadas</span></div>
+        <div class="legend" id="legend"></div>
+      </section>
+    </div>
+
+    <section class="feed">
+      <div class="feed-head"><h2>📍 Minhas observações nesta sessão</h2><button class="btn soft" id="exportAll" style="padding:8px 10px">Exportar lista TXT</button></div>
+      <div id="feedList"><div class="empty">Suas fotos desta sessão aparecerão aqui.</div></div>
+    </section>
+  </main>
+  <div id="toast" role="status"></div>
+
+  <script>
+    // Configure estes dois valores para habilitar publicação e mapa colaborativo.
+    const SUPABASE_URL = "https://SEU-PROJETO.supabase.co";
+    const SUPABASE_ANON_KEY = "SUA_CHAVE_ANON_PUBLICA";
+
+    const CONDITIONS = [
+      ["Ensolarado","#e3a91b"], ["Parcialmente nublado","#6d9bc4"], ["Nublado","#657c8b"],
+      ["Encoberto","#52616b"], ["Chuva fraca","#2686c3"], ["Chuva moderada","#1767ad"],
+      ["Chuva forte","#154b84"], ["Garoa","#55a9cc"], ["Tempestade","#7956a4"],
+      ["Raios e trovões","#593c88"], ["Granizo","#59727c"], ["Neve","#8db8d8"],
+      ["Neblina","#94a3a1"], ["Névoa seca / fumaça","#a78968"], ["Vento forte","#3d9c83"],
+      ["Rajadas de vento","#24856d"], ["Calor intenso","#e76b3b"], ["Frio intenso","#55a2b8"],
+      ["Chuva e sol","#58a864"], ["Arco-íris","#d85786"]
+    ];
+
+    const $ = (id) => document.getElementById(id);
+    let supabaseClient = null, user = null, stream = null, photoBlob = null;
+    let currentRecord = null, gps = null, orientation = null, ambientLux = null;
+    let map, vectorSource, records = [], myRecords = [];
+    const configured = !SUPABASE_URL.includes("SEU-PROJETO") && !SUPABASE_ANON_KEY.includes("SUA_CHAVE");
+
+    CONDITIONS.forEach(([name]) => {
+      $("weather").add(new Option(name, name));
+      $("filterWeather").add(new Option(name, name));
+    });
+    CONDITIONS.forEach(([name,color]) => {
+      const item = document.createElement("span");
+      item.innerHTML = '<i class="dot" style="background:' + color + '"></i>' + name;
+      $("legend").appendChild(item);
+    });
+
+    function toast(message) {
+      $("toast").textContent = message;
+      $("toast").style.display = "block";
+      clearTimeout(toast.timer);
+      toast.timer = setTimeout(() => $("toast").style.display = "none", 3400);
+    }
+    function timeNow() {
+      const d = new Date();
+      return d.toLocaleString("pt-BR", { dateStyle:"short", timeStyle:"medium" });
+    }
+    function setLocalTime() { $("timeValue").textContent = timeNow(); }
+    setInterval(setLocalTime, 1000); setLocalTime();
+
+    if (configured && window.supabase) {
+      supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      $("connectionStatus").textContent = "Conectando ao serviço…";
+      supabaseClient.auth.signInAnonymously().then(({data,error}) => {
+        if (error) throw error;
+        user = data.user;
+        $("connectionStatus").textContent = "Publicação colaborativa conectada";
+        loadApproved();
+      }).catch((e) => {
+        $("connectionStatus").textContent = "Falha na conexão · modo local";
+        console.error(e);
+      });
+    } else {
+      $("connectionStatus").textContent = "Modo local · configure Supabase para publicar";
+    }
+
+    function initMap() {
+      if (!window.ol) { $("map").innerHTML = "Não foi possível carregar o mapa."; return; }
+      vectorSource = new ol.source.Vector();
+      const layer = new ol.layer.Vector({ source: vectorSource, style: (feature) => {
+        const color = feature.get("color") || "#176b55";
+        return new ol.style.Style({
+          image: new ol.style.Circle({ radius:8, fill:new ol.style.Fill({color}), stroke:new ol.style.Stroke({color:"#fff",width:2}) }),
+          text: new ol.style.Text({ text:feature.get("label") || "", offsetY:-18, font:"12px sans-serif", fill:new ol.style.Fill({color:"#17382f"}), stroke:new ol.style.Stroke({color:"#fff",width:3}) })
+        });
+      }});
+      map = new ol.Map({
+        target:"map",
+        layers:[
+          new ol.layer.Tile({source:new ol.source.OSM()}),
+          layer
+        ],
+        view:new ol.View({center:ol.proj.fromLonLat([-46.6333,-23.5505]),zoom:4}),
+        controls:ol.control.defaults.defaults({attribution:true})
+      });
+      map.on("singleclick", (event) => {
+        const feature = map.forEachFeatureAtPixel(event.pixel, f => f);
+        if (feature) toast(feature.get("label") + (feature.get("city") ? " · " + feature.get("city") : ""));
+      });
+    }
+    initMap();
+
+    async function loadApproved() {
+      if (!supabaseClient) return;
+      let query = supabaseClient.from("registros").select("*").eq("status","approved").order("captured_at",{ascending:false}).limit(1000);
+      const weather = $("filterWeather").value;
+      if (weather) query = query.eq("weather", weather);
+      const state = $("filterState").value.trim();
+      const city = $("filterCity").value.trim();
+      if (state) query = query.ilike("state", "%" + state + "%");
+      if (city) query = query.ilike("city", "%" + city + "%");
+      const from = $("filterFrom").value, to = $("filterTo").value;
+      if (from) query = query.gte("captured_at", new Date(from).toISOString());
+      if (to) query = query.lte("captured_at", new Date(to).toISOString());
+
+      const {data,error} = await query;
+      if (error) { console.error(error); toast("Não foi possível carregar o mapa. Verifique a configuração."); return; }
+      records = data || [];
+      drawMap();
+    }
+
+    function drawMap() {
+      if (!vectorSource) return;
+      vectorSource.clear();
+      records.filter(r => r.latitude != null && r.longitude != null).forEach(r => {
+        const condition = CONDITIONS.find(c => c[0] === r.weather);
+        const feature = new ol.Feature({
+          geometry:new ol.geom.Point(ol.proj.fromLonLat([Number(r.longitude),Number(r.latitude)])),
+          label:r.weather, city:r.city || "", color:condition ? condition[1] : "#176b55"
+        });
+        vectorSource.addFeature(feature);
+      });
+      $("mapCount").textContent = records.filter(r => r.latitude != null && r.longitude != null).length + " registros no mapa";
+    }
+
+    $("applyFilters").onclick = loadApproved;
+    $("refreshMap").onclick = loadApproved;
+
+    $("startCamera").onclick = async () => {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast("Câmera indisponível. Use “Escolher foto” ou abra em HTTPS."); return;
+      }
+      try {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+        $("camera").srcObject = stream;
+        $("camera").classList.add("active");
+        $("preview").classList.remove("active");
+        $("cameraPlaceholder").hidden = true;
+        $("captureBtn").disabled = false;
+        $("cameraState").textContent = "Câmera ativa";
+      } catch (e) { toast("Permita o acesso à câmera ou use a opção de escolher foto."); }
+    };
+
+    $("choosePhoto").onclick = () => $("fileInput").click();
+    $("fileInput").onchange = async (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      try {
+        photoBlob = await normalizeImage(file);
+        showPreview(URL.createObjectURL(photoBlob));
+        $("captureBtn").disabled = false;
+        currentRecord = null;
+        updateButtons();
+      } catch (e) { toast("Não foi possível abrir essa imagem."); }
+    };
+
+    function showPreview(src) {
+      $("preview").src = src;
+      $("preview").classList.add("active");
+      $("camera").classList.remove("active");
+      $("cameraPlaceholder").hidden = true;
+    }
+
+    function normalizeImage(file) {
+      return new Promise((resolve,reject) => {
+        const img = new Image();
+        img.onload = () => {
+          const max = 2200, scale = Math.min(1, max / Math.max(img.width,img.height));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+          canvas.getContext("2d").drawImage(img,0,0,canvas.width,canvas.height);
+          canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("canvas")), "image/jpeg", .88);
+          URL.revokeObjectURL(img.src);
+        };
+        img.onerror = reject;
+        img.src = URL.createObjectURL(file);
+      });
+    }
+
+    $("gpsBtn").onclick = getGPS;
+    function getGPS() {
+      if (!navigator.geolocation) { toast("Geolocalização não suportada."); return; }
+      $("gpsBtn").disabled = true;
+      navigator.geolocation.getCurrentPosition((pos) => {
+        gps = {latitude:pos.coords.latitude, longitude:pos.coords.longitude, altitude:pos.coords.altitude};
+        $("gpsValue").textContent = gps.latitude.toFixed(5) + ", " + gps.longitude.toFixed(5);
+        $("altValue").textContent = gps.altitude == null ? "Indisponível" : gps.altitude.toFixed(1) + " m";
+        $("gpsBtn").disabled = false;
+        toast("Localização obtida.");
+      }, (err) => {
+        $("gpsBtn").disabled = false;
+        toast(err.code === 1 ? "Permissão de localização negada." : "Não foi possível obter o GPS.");
+      }, {enableHighAccuracy:true,timeout:15000,maximumAge:0});
+    }
+
+    $("sensorBtn").onclick = async () => {
+      try {
+        if (typeof DeviceOrientationEvent !== "undefined" &&
+            typeof DeviceOrientationEvent.requestPermission === "function") {
+          const result = await DeviceOrientationEvent.requestPermission();
+          if (result !== "granted") throw new Error("permission");
+        }
+        window.addEventListener("deviceorientation", onOrientation, true);
+        if ("AmbientLightSensor" in window) {
+          try {
+            const sensor = new AmbientLightSensor();
+            sensor.addEventListener("reading", () => {
+              ambientLux = sensor.illuminance;
+              $("lightValue").textContent = Math.round(ambientLux) + " lux";
+            });
+            sensor.addEventListener("error", () => $("lightValue").textContent = "Indisponível");
+            sensor.start();
+          } catch (e) { $("lightValue").textContent = "Não autorizado"; }
+        }
+        $("liveBadge").hidden = false;
+        toast("Sensores ativados quando disponíveis.");
+      } catch (e) {
+        toast("Sensores bloqueados ou indisponíveis neste navegador.");
+      }
+    };
+
+    function onOrientation(event) {
+      let heading = null;
+      if (typeof event.webkitCompassHeading === "number") heading = event.webkitCompassHeading;
+      else if (event.absolute && typeof event.alpha === "number") heading = (360 - event.alpha + 360) % 360;
+      const beta = event.beta, gamma = event.gamma;
+      orientation = {azimuth:heading, beta, gamma};
+      $("azValue").textContent = heading == null ? "Indisponível" : Math.round(heading) + "° " + compassDirection(heading);
+      $("tiltValue").textContent = beta == null ? "Indisponível" : "β " + Math.round(beta) + "° · γ " + Math.round(gamma || 0) + "°";
+    }
+    function compassDirection(degrees) {
+      return ["N","NE","L","SE","S","SO","O","NO"][Math.round(degrees / 45) % 8];
+    }
+
+    $("captureBtn").onclick = async () => {
+      if ($("camera").classList.contains("active") && $("camera").videoWidth) {
+        const canvas = $("photoCanvas");
+        canvas.width = $("camera").videoWidth; canvas.height = $("camera").videoHeight;
+        canvas.getContext("2d").drawImage($("camera"),0,0);
+        photoBlob = await new Promise(resolve => canvas.toBlob(resolve,"image/jpeg",.9));
+      }
+      if (!photoBlob) { toast("Tire uma foto ou escolha uma imagem primeiro."); return; }
+      if ($("locationToggle").checked && !gps) getGPS();
+      if ($("stampToggle").checked) photoBlob = await stampImage(photoBlob);
+      showPreview(URL.createObjectURL(photoBlob));
+      currentRecord = null;
+      updateButtons();
+      renderFeed();
+      toast("Foto pronta. Confira os dados antes de publicar.");
+    };
+
+    function stampImage(blob) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img,0,0);
+          const scale = Math.max(1, canvas.width / 900);
+          const lines = [
+            timeNow(),
+            $("weather").value,
+            gps ? "GPS " + gps.latitude.toFixed(5) + ", " + gps.longitude.toFixed(5) : "GPS indisponível",
+            gps && gps.altitude != null ? "Altitude " + gps.altitude.toFixed(1) + " m" : "Altitude indisponível",
+            orientation && orientation.azimuth != null ? "Direção " + Math.round(orientation.azimuth) + "° " + compassDirection(orientation.azimuth) : "Direção indisponível",
+            orientation && orientation.beta != null ? "Inclinação β " + Math.round(orientation.beta) + "° · γ " + Math.round(orientation.gamma || 0) + "°" : "Inclinação indisponível",
+            ambientLux != null ? "Luz " + Math.round(ambientLux) + " lux" : "Luz ambiente indisponível"
+          ];
+          const size = Math.max(13, Math.round(canvas.width * .018));
+          const pad = size * .7, line = size * 1.42;
+          const boxH = pad * 2 + line * lines.length;
+          ctx.fillStyle = "rgba(8,25,22,.74)";
+          ctx.fillRect(0, canvas.height - boxH, canvas.width, boxH);
+          ctx.fillStyle = "#fff"; ctx.font = "600 " + size + "px system-ui, sans-serif";
+          lines.forEach((text,i) => ctx.fillText(text, pad, canvas.height - boxH + pad + size + i * line, canvas.width - pad * 2));
+          canvas.toBlob(out => resolve(out || blob),"image/jpeg",.9);
+          URL.revokeObjectURL(img.src);
+        };
+        img.onerror = () => resolve(blob);
+        img.src = URL.createObjectURL(blob);
+      });
+    }
+
+    function recordText(record) {
+      const parts = [
+        "FotoTempo — registro de observação",
+        "Data/hora: " + new Date(record.captured_at).toLocaleString("pt-BR"),
+        "Condição: " + record.weather,
+        "Local: " + [record.city,record.state].filter(Boolean).join(" / ") || "Não informado",
+        "Latitude: " + (record.latitude ?? "não informada"),
+        "Longitude: " + (record.longitude ?? "não informada"),
+        "Altitude: " + (record.altitude == null ? "indisponível" : record.altitude + " m"),
+        "Azimute: " + (record.azimuth == null ? "indisponível" : record.azimuth + "°"),
+        "Direção: " + (record.direction || "indisponível"),
+        "Inclinação: " + (record.inclination == null ? "indisponível" : record.inclination + "°"),
+        "Luz ambiente: " + (record.ambient_light == null ? "indisponível" : record.ambient_light + " lux"),
+        "Legenda: " + (record.caption || "—"),
+        "Foto: " + (record.photo_url || "arquivo ainda não publicado"),
+        "Status: " + (record.status || "rascunho local")
+      ];
+      return parts.join("\n");
+    }
+
+    function createRecord(status) {
+      const includeLocation = $("locationToggle").checked;
+      const heading = orientation && orientation.azimuth != null ? Math.round(orientation.azimuth) : null;
+      return {
+        captured_at:new Date().toISOString(),
+        weather:$("weather").value,
+        latitude:includeLocation && gps ? gps.latitude : null,
+        longitude:includeLocation && gps ? gps.longitude : null,
+        altitude:includeLocation && gps && gps.altitude != null ? gps.altitude : null,
+        azimuth:heading,
+        direction:heading == null ? null : compassDirection(heading),
+        inclination:orientation && orientation.beta != null ? Math.round(orientation.beta) : null,
+        ambient_light:ambientLux == null ? null : Math.round(ambientLux),
+        city:$("city").value.trim() || null,
+        state:$("state").value.trim() || null,
+        caption:$("caption").value.trim() || null,
+        status:status || "rascunho local"
+      };
+    }
+
+    function updateButtons() {
+      const hasPhoto = !!photoBlob;
+      $("publishBtn").disabled = !hasPhoto || !supabaseClient || !user;
+      $("shareBtn").disabled = !hasPhoto;
+      $("downloadBtn").disabled = !hasPhoto;
+    }
+
+    $("publishBtn").onclick = async () => {
+      if (!photoBlob || !supabaseClient || !user) { toast("Configure o Supabase para publicar."); return; }
+      $("publishBtn").disabled = true;
+      try {
+        const id = crypto.randomUUID();
+        const path = user.id + "/" + id + ".jpg";
+        const {error:uploadError} = await supabaseClient.storage.from("fotos").upload(path,photoBlob,{contentType:"image/jpeg",upsert:false});
+        if (uploadError) throw uploadError;
+        const {data:{publicUrl}} = supabaseClient.storage.from("fotos").getPublicUrl(path);
+        const record = createRecord("pending");
+        record.owner_id = user.id; record.photo_path = path; record.photo_url = publicUrl;
+        const {data,error} = await supabaseClient.from("registros").insert(record).select().single();
+        if (error) {
+          await supabaseClient.storage.from("fotos").remove([path]);
+          throw error;
+        }
+        currentRecord = data;
+        myRecords.unshift(data);
+        renderFeed();
+        toast("Enviado para revisão. Ele aparecerá no mapa após aprovação.");
+      } catch (e) {
+        console.error(e);
+        toast("Falha ao publicar. Confira bucket, tabela e políticas do Supabase.");
+      } finally { $("publishBtn").disabled = false; }
+    };
+
+    $("shareBtn").onclick = async () => {
+      const record = currentRecord || createRecord("rascunho local");
+      const text = recordText(record);
+      try {
+        if (navigator.share) await navigator.share({title:"Observação FotoTempo",text});
+        else { await navigator.clipboard.writeText(text); toast("Texto copiado para a área de transferência."); }
+      } catch (e) { if (e.name !== "AbortError") downloadText(text,"observacao-fototempo.txt"); }
+    };
+    $("downloadBtn").onclick = () => downloadText(recordText(currentRecord || createRecord("rascunho local")),"observacao-fototempo.txt");
+    $("exportAll").onclick = () => {
+      if (!myRecords.length) { toast("Ainda não há publicações nesta sessão para exportar."); return; }
+      downloadText(myRecords.map(recordText).join("\n\n------------------------------\n\n"),"meus-registros-fototempo.txt");
+    };
+
+    function downloadText(text,filename) {
+      const blob = new Blob([text],{type:"text/plain;charset=utf-8"});
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href),1000);
+    }
+
+    async function deleteRecord(record) {
+      if (!supabaseClient || !record.id || !record.owner_id || record.owner_id !== user.id) {
+        toast("Só é possível excluir publicações próprias."); return;
+      }
+      if (!confirm("Excluir esta publicação e sua foto?")) return;
+      try {
+        const {error:dbError} = await supabaseClient.from("registros").delete().eq("id",record.id).eq("owner_id",user.id);
+        if (dbError) throw dbError;
+        if (record.photo_path) await supabaseClient.storage.from("fotos").remove([record.photo_path]);
+        myRecords = myRecords.filter(r => r.id !== record.id);
+        renderFeed(); toast("Publicação e foto excluídas.");
+      } catch (e) { console.error(e); toast("Não foi possível excluir. Verifique as políticas de acesso."); }
+    }
+
+    function renderFeed() {
+      const root = $("feedList");
+      root.innerHTML = "";
+      if (!photoBlob && !myRecords.length) {
+        root.innerHTML = '<div class="empty">Suas fotos desta sessão aparecerão aqui.</div>'; return;
+      }
+      if (photoBlob && !currentRecord) {
+        const local = createRecord("rascunho local");
+        const card = makeCard(local, URL.createObjectURL(photoBlob), false);
+        root.appendChild(card);
+      }
+      myRecords.forEach(r => root.appendChild(makeCard(r,r.photo_url,true)));
+    }
+
+    function makeCard(record,image,isPublished) {
+      const card = document.createElement("article"); card.className = "record";
+      const img = document.createElement("img"); img.src = image || ""; img.alt = "Foto da observação";
+      const info = document.createElement("div"); info.className = "record-info";
+      const title = document.createElement("b"); title.textContent = record.weather + (record.city ? " · " + record.city : "");
+      const small = document.createElement("small"); small.textContent = record.status === "pending" ? "Aguardando revisão" : new Date(record.captured_at).toLocaleString("pt-BR");
+      info.append(title,small);
+      const actions = document.createElement("div"); actions.className = "record-actions";
+      const textBtn = document.createElement("button"); textBtn.textContent = "Texto"; textBtn.onclick = () => downloadText(recordText(record),"registro-fototempo.txt");
+      actions.appendChild(textBtn);
+      if (isPublished && record.owner_id === user?.id) {
+        const del = document.createElement("button"); del.textContent = "Excluir"; del.onclick = () => deleteRecord(record); actions.appendChild(del);
+      }
+      card.append(img,info,actions); return card;
+    }
+
+    async function loadMine() {
+      if (!supabaseClient || !user) return;
+      const {data,error} = await supabaseClient.from("registros").select("*").eq("owner_id",user.id).order("captured_at",{ascending:false}).limit(100);
+      if (!error) { myRecords = data || []; renderFeed(); }
+    }
+    if (supabaseClient) {
+      const timer = setInterval(() => { if (user) { clearInterval(timer); loadMine(); } }, 500);
+    }
+
+    $("locationToggle").addEventListener("change", () => {
+      if ($("locationToggle").checked && !gps) toast("Ative o GPS se quiser incluir coordenadas.");
+    });
+  </script>
+</body>
+</html>
