@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#123b35">
+  <link rel="canonical" href="https://kleberataide.github.io/youinmet/">
   <title>FotoTempo — registros colaborativos</title>
 
   <!--
@@ -12,13 +13,36 @@
   HTTPS (ou localhost). OpenLayers e Supabase são carregados por CDN.
 
   CONFIGURAÇÃO PARA PUBLICAR:
-  1) Crie um projeto no Supabase e habilite Authentication > Providers > Anonymous.
+  1) Crie um projeto no Supabase e habilite Authentication > Providers > Google.
+     No Google Cloud Console, crie um cliente OAuth do tipo "Aplicativo da Web".
+     Em "Origens JavaScript autorizadas", adicione:
+       https://kleberataide.github.io
+     Em "URIs de redirecionamento autorizados", adicione a URL de callback
+     exibida em Supabase > Authentication > Providers > Google.
+     Copie o Client ID e o Client Secret do Google para a configuração do
+     provedor Google no Supabase. Não coloque o Client Secret neste arquivo.
   2) Crie um bucket público chamado "fotos".
   3) No SQL Editor do Supabase, execute o SQL abaixo.
   4) Substitua SUPABASE_URL e SUPABASE_ANON_KEY no início do script.
      A chave anon pode estar no navegador; nunca coloque a service_role key aqui.
-  5) Hospede este index.html em um site HTTPS, por exemplo, Netlify, Vercel ou
-     GitHub Pages. Configure as políticas de autenticação/origem conforme necessário.
+  5) Para publicar neste endereço do GitHub Pages:
+     https://kleberataide.github.io/youinmet/
+     salve este arquivo como "index.html" na pasta principal do repositório
+     "youinmet" e envie (commit/push) para o GitHub. Em Settings > Pages,
+     selecione a branch usada pelo projeto (por exemplo, main) e a pasta raiz
+     ("/"). Aguarde a publicação e teste o endereço acima em HTTPS.
+  6) No Supabase, abra Authentication > URL Configuration e configure
+     Site URL como:
+     https://kleberataide.github.io/youinmet/
+     Em Redirect URLs, permita também:
+     https://kleberataide.github.io/youinmet/
+     O usuário precisará entrar com Google antes de publicar. O mapa público
+     continua disponível sem login.
+  7) No código, substitua SUPABASE_URL e SUPABASE_ANON_KEY pelos valores do
+     Supabase. Use somente a chave pública anon/publishable — nunca a
+     service_role key.
+  8) As novas publicações ficam pendentes e só aparecem no mapa depois de
+     aprovadas. Para ver o fluxo de moderação, consulte a seção MODERAÇÃO abaixo.
 
   SQL INICIAL (execute no Supabase; crie antes o bucket público "fotos"):
 
@@ -124,6 +148,10 @@
     .brand { display:flex; align-items:center; gap:11px; font-weight:800; letter-spacing:.2px; }
     .brand-mark { display:grid; place-items:center; width:38px; height:38px; border-radius:13px; background:#d9f3df; color:var(--green-dark); font-size:20px; }
     .topbar small { color:#c3d8d0; }
+    .auth-controls { display:flex; align-items:center; justify-content:flex-end; gap:10px; }
+    .auth-btn { border:1px solid rgba(255,255,255,.35); border-radius:999px; padding:8px 12px; color:#fff; background:rgba(255,255,255,.12); font-weight:700; white-space:nowrap; }
+    .auth-btn:hover { background:rgba(255,255,255,.22); }
+    .auth-btn:disabled { opacity:.5; cursor:not-allowed; }
     main { max-width:1180px; margin:auto; padding:24px 18px 48px; }
     .intro { margin:0 0 20px; display:flex; justify-content:space-between; gap:20px; align-items:end; }
     h1 { font-size:clamp(24px, 4vw, 36px); margin:0 0 6px; letter-spacing:-.8px; }
@@ -208,7 +236,10 @@
     @media(min-width:851px) { .camera-wrap { aspect-ratio:4/3; min-height:360px; max-height:620px; } }
     @media(max-width:520px) {
       main { padding:18px 12px 34px; }
-      .topbar { padding:12px; }
+      .topbar { padding:12px; align-items:flex-start; }
+      .auth-controls { flex-direction:column; align-items:flex-end; gap:6px; }
+      .auth-controls small { text-align:right; font-size:10px; }
+      .auth-btn { padding:7px 9px; font-size:11px; }
       .intro { align-items:flex-start; flex-direction:column; }
       .content { padding:10px; }
       .camera-wrap { aspect-ratio:3/4; min-height:410px; max-height:72svh; border-radius:14px; }
@@ -224,7 +255,11 @@
 <body>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">☼</span><span>FotoTempo<br><small>Observações do tempo, no lugar onde acontecem</small></span></div>
-    <small id="connectionStatus">Modo local · configure a publicação</small>
+    <div class="auth-controls">
+      <small id="connectionStatus">Modo local · configure a publicação</small>
+      <button class="auth-btn" id="loginBtn" type="button">Entrar com Google</button>
+      <button class="auth-btn" id="logoutBtn" type="button" hidden>Sair</button>
+    </div>
   </header>
 
   <main>
@@ -371,20 +406,73 @@
     function setLocalTime() { $("timeValue").textContent = timeNow(); }
     setInterval(setLocalTime, 1000); setLocalTime();
 
+    function isGoogleUser(candidate) {
+      return !!candidate && (
+        candidate.app_metadata?.provider === "google" ||
+        (candidate.identities || []).some(identity => identity.provider === "google")
+      );
+    }
+
+    function refreshAuthUI() {
+      const signedIn = isGoogleUser(user);
+      $("loginBtn").hidden = signedIn;
+      $("logoutBtn").hidden = !signedIn;
+      $("publishBtn").disabled = !photoBlob || !supabaseClient || !signedIn;
+      if (!configured) {
+        $("loginBtn").disabled = true;
+        $("connectionStatus").textContent = "Modo local · configure Supabase para publicar";
+      } else {
+        $("loginBtn").disabled = signedIn;
+        $("connectionStatus").textContent = signedIn
+          ? "Google conectado · publicação habilitada"
+          : "Entre com Google para publicar";
+      }
+    }
+
     if (configured && window.supabase) {
       supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-      $("connectionStatus").textContent = "Conectando ao serviço…";
-      supabaseClient.auth.signInAnonymously().then(({data,error}) => {
-        if (error) throw error;
-        user = data.user;
-        $("connectionStatus").textContent = "Publicação colaborativa conectada";
-        loadApproved();
-      }).catch((e) => {
-        $("connectionStatus").textContent = "Falha na conexão · modo local";
-        console.error(e);
+      $("connectionStatus").textContent = "Verificando conexão…";
+
+      $("loginBtn").onclick = async () => {
+        if (!supabaseClient) return;
+        const redirectTo = window.location.origin + window.location.pathname;
+        const {error} = await supabaseClient.auth.signInWithOAuth({
+          provider: "google",
+          options: {redirectTo}
+        });
+        if (error) {
+          console.error(error);
+          toast("Não foi possível iniciar o login com Google.");
+        }
+      };
+
+      $("logoutBtn").onclick = async () => {
+        const {error} = await supabaseClient.auth.signOut();
+        if (error) {
+          console.error(error);
+          toast("Não foi possível sair da conta.");
+        }
+      };
+
+      supabaseClient.auth.onAuthStateChange((_event, session) => {
+        user = isGoogleUser(session?.user) ? session.user : null;
+        refreshAuthUI();
+        if (user) loadMine();
+        updateButtons();
       });
+
+      supabaseClient.auth.getSession().then(({data, error}) => {
+        if (error) console.error(error);
+        user = isGoogleUser(data?.session?.user) ? data.session.user : null;
+        refreshAuthUI();
+        if (user) loadMine();
+        updateButtons();
+      });
+
+      loadApproved();
     } else {
       $("connectionStatus").textContent = "Modo local · configure Supabase para publicar";
+      $("loginBtn").disabled = true;
     }
 
     function initMap() {
@@ -669,13 +757,20 @@
 
     function updateButtons() {
       const hasPhoto = !!photoBlob;
-      $("publishBtn").disabled = !hasPhoto || !supabaseClient || !user;
+      $("publishBtn").disabled = !hasPhoto || !supabaseClient || !isGoogleUser(user);
       $("shareBtn").disabled = !hasPhoto;
       $("downloadBtn").disabled = !hasPhoto;
     }
 
     $("publishBtn").onclick = async () => {
-      if (!photoBlob || !supabaseClient || !user) { toast("Configure o Supabase para publicar."); return; }
+      if (!isGoogleUser(user)) {
+        toast("Entre com sua conta Google antes de publicar no mapa.");
+        return;
+      }
+      if (!photoBlob || !supabaseClient) {
+        toast("Configure o Supabase e selecione uma foto para publicar.");
+        return;
+      }
       $("publishBtn").disabled = true;
       try {
         const id = crypto.randomUUID();
@@ -770,9 +865,7 @@
       const {data,error} = await supabaseClient.from("registros").select("*").eq("owner_id",user.id).order("captured_at",{ascending:false}).limit(100);
       if (!error) { myRecords = data || []; renderFeed(); }
     }
-    if (supabaseClient) {
-      const timer = setInterval(() => { if (user) { clearInterval(timer); loadMine(); } }, 500);
-    }
+
 
     $("locationToggle").addEventListener("change", () => {
       if ($("locationToggle").checked && !gps) toast("Ative o GPS se quiser incluir coordenadas.");
